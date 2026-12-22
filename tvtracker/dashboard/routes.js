@@ -89,6 +89,49 @@ function buildDashboardRouter(client, deps) {
 
   router.use(express.json({ limit: '100kb' }));
 
+  // Cookie-authenticated state changes must originate from this same host.
+  // The dashboard uses same-origin fetch(), which supplies the Origin header.
+  router.use((req, res, next) => {
+    if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
+    const origin = req.get('origin');
+    const host = req.get('host');
+    if (!origin || !host) return res.status(403).json({ error: 'Cross-origin request blocked.' });
+    try {
+      if (new URL(origin).host !== host) return res.status(403).json({ error: 'Cross-origin request blocked.' });
+    } catch {
+      return res.status(403).json({ error: 'Invalid request origin.' });
+    }
+    next();
+  });
+
+  // In-memory login throttling. The proxy-aware req.ip is configured in index.js.
+  const loginAttempts = new Map();
+  const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+  const LOGIN_MAX_ATTEMPTS = 8;
+  function loginRateLimit(req, res, next) {
+    const key = req.ip || req.socket.remoteAddress || 'unknown';
+    const now = Date.now();
+    // Keep the throttle map bounded and discard expired client entries.
+    if (loginAttempts.size > 5000) {
+      for (const [ip, entry] of loginAttempts) {
+        if (now - entry.startedAt >= LOGIN_WINDOW_MS) loginAttempts.delete(ip);
+      }
+      while (loginAttempts.size > 5000) loginAttempts.delete(loginAttempts.keys().next().value);
+    }
+    let bucket = loginAttempts.get(key);
+    if (!bucket || now - bucket.startedAt >= LOGIN_WINDOW_MS) {
+      bucket = { startedAt: now, count: 0 };
+      loginAttempts.set(key, bucket);
+    }
+    if (bucket.count >= LOGIN_MAX_ATTEMPTS) {
+      const retryAfter = Math.max(1, Math.ceil((LOGIN_WINDOW_MS - (now - bucket.startedAt)) / 1000));
+      res.set('Retry-After', String(retryAfter));
+      return res.status(429).json({ error: 'Too many login attempts. Try again later.' });
+    }
+    bucket.count += 1;
+    next();
+  }
+
   // Discord ids -> readable usernames (cache first, then a bounded fetch).
   async function resolveUserNames(ids) {
     const unique = [...new Set(ids.filter(Boolean))];
@@ -115,7 +158,7 @@ function buildDashboardRouter(client, deps) {
   }
 
   // ---- Auth ----------------------------------------------------------
-  router.post('/login', (req, res) => {
+  router.post('/login', loginRateLimit, (req, res) => {
     const { password } = req.body || {};
     const expected = process.env.DASHBOARD_PASSWORD;
     if (!expected) {
@@ -127,6 +170,7 @@ function buildDashboardRouter(client, deps) {
     if (typeof password !== 'string' || !crypto.timingSafeEqual(a, b)) {
       return res.status(401).json({ error: 'Incorrect password.' });
     }
+    loginAttempts.delete(req.ip || req.socket.remoteAddress || 'unknown');
     setSessionCookie(res);
     res.json({ ok: true });
   });
@@ -148,8 +192,15 @@ function buildDashboardRouter(client, deps) {
     '/overview',
     wrap(async (req, res) => {
       const data = await loadData();
-      const guildIds = Object.keys(data.guilds);
-      const totalTrackedUsers = guildIds.reduce((sum, id) => sum + (data.guilds[id].users?.length || 0), 0);
+      // Refresh Discord's authoritative guild list before reporting server totals.
+      // Fall back to the gateway cache if Discord's API is temporarily unavailable.
+      const guilds = await client.guilds.fetch().catch(() => client.guilds.cache);
+      // Count unique tracked Simkl accounts in servers the bot is currently in.
+      const trackedAccounts = new Set();
+      for (const guild of guilds.values()) {
+        for (const user of data.guilds[guild.id]?.users || []) trackedAccounts.add(String(user.id));
+      }
+      const totalTrackedUsers = trackedAccounts.size;
       const totalRecommendations = Object.values(data.globalRecommendations || {}).reduce((s, r) => s + (r.recommendedBy?.length || 0), 0);
 
       const feedback = await allFeedback();
@@ -159,7 +210,7 @@ function buildDashboardRouter(client, deps) {
       res.json({
         botTag: client.user?.tag || null,
         botAvatar: client.user?.displayAvatarURL?.({ size: 128 }) || null,
-        totalServers: client.guilds.cache.size,
+        totalServers: guilds.size,
         totalTrackedUsers,
         totalRecommendations,
         linkedAccounts: Object.keys(data.linkedAccounts).length,
@@ -187,6 +238,8 @@ function buildDashboardRouter(client, deps) {
     '/servers',
     wrap(async (req, res) => {
       const data = await loadData();
+      // Use full gateway Guild objects here; fetch() may return lightweight
+      // OAuth2Guild records without channel managers.
       const servers = client.guilds.cache.map((guild) => {
         const guildData = data.guilds[guild.id];
         const channel = guildData?.channelId ? guild.channels.cache.get(guildData.channelId) : null;

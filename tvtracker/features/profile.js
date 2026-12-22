@@ -10,6 +10,7 @@ const { pickTags } = require('./tags');
 const { ctx } = require('./ctx');
 const artRoutes = require('./artRoutes');
 const { getRecentActivities } = require('../catalog');
+const profileTags = require('./profileTags');
 
 /* ---------------------------------------------------------------------------
  * /profile — a personal anime page, built as an interactive card.
@@ -68,6 +69,8 @@ function identityLines(u, user, al, pal, ownerId) {
   const status = u.profile.tagline ? `  ·  *${ui.softEsc(u.profile.tagline)}*` : '';
   const meta = [user?.username ? `@${user.username}` : null, al ? `[Simkl ↗](${al.siteUrl})` : null, `${pal.name} theme`].filter(Boolean).join('  ·  ');
   const lines = [`## ${ui.esc(name)}${badges}${status}`];
+  const tagChips = profileTags.pills(u);
+  if (tagChips) lines.push(tagChips);
   if (u.profile.bio && u.profile.sections.includes('bio')) lines.push(ui.softEsc(u.profile.bio));
   lines.push(`-# ${meta}`);
   return lines;

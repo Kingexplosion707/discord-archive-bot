@@ -6,6 +6,7 @@ const { ctx } = require('./ctx');
 const { snapshot, getOpenings, titleOf } = require('./media');
 const picker = require('./picker');
 const statsUi = require('./statsUi');
+const profileTags = require('./profileTags');
 
 /* ---------------------------------------------------------------------------
  * /settings — the customisation studio.
@@ -33,6 +34,7 @@ const statsUi = require('./statsUi');
 const CATEGORIES = {
   look: { label: 'Appearance', emoji: '🎨', description: 'Theme, colours and banner' },
   profile: { label: 'Profile', emoji: '👤', description: 'Name, tagline, bio, featured title, trailers' },
+  tags: { label: 'Profile tags', emoji: '🏷️', description: 'Earn tags and show up to 5 on your profile' },
   showcase: { label: 'Showcase', emoji: '🧩', description: 'Choose what your profile shows, and the layout' },
   activity: { label: 'Activity posts', emoji: '📡', description: 'How your watch updates look in servers' },
   privacy: { label: 'Privacy', emoji: '🔒', description: 'Who can see what' },
@@ -177,6 +179,8 @@ async function panelBlocks(userId, d, interaction) {
       }
     }
   }
+
+  if (cat === 'tags') blocks.push(...(await profileTags.panelBlocks(userId, d)));
 
   if (cat === 'showcase') {
     blocks.push(ui.text('-# Pick what appears on your profile. Your **layout** decides the order.'));
@@ -330,6 +334,8 @@ async function previewCard(userId, d) {
   if (g) children.push(g);
   const badges = social.badgesFor(userId).map((b) => `  \`${b.label}\``).join('');
   const lines = [`## ${ui.esc(name)}${badges}${u.profile.tagline ? `  ·  *${ui.softEsc(u.profile.tagline)}*` : ''}`];
+  const tagChips = profileTags.pills(u);
+  if (tagChips) lines.push(tagChips);
   if (u.profile.bio && u.profile.sections.includes('bio')) lines.push(ui.softEsc(ui.clip(u.profile.bio, 300)));
   lines.push(`-# ${user ? `@${user.username} · ` : ''}${pal.name} theme`);
   if (headerImg && g) {
@@ -377,6 +383,8 @@ async function save(userId, d) {
   const s = await ctx.loadSocial();
   const u = social.getUser(s, userId);
   for (const f of DRAFT_FIELDS) u[f] = clone(d.data[f]);
+  profileTags.sanitize(u); // only tags that are actually earned stay picked
+  d.data.profile.tags = [...u.profile.tags];
   u.profile.customizedAt = new Date().toISOString();
   if (d.autoPost !== undefined) {
     const core = await ctx.loadData();
@@ -510,7 +518,16 @@ async function onComponent(interaction) {
   switch (key) {
     case 'cat':
       d.cat = v[0];
+      if (v[0] === 'tags') d.tagRefresh = true; // re-check what's been earned
       break;
+    case 'tagcat':
+    case 'tagpick':
+    case 'tagsearch':
+    case 'tagclear': {
+      const r = await profileTags.handleComponent(me, d, key, v);
+      if (r.modal) return interaction.showModal(r.modal);
+      return respondPanel(interaction, r.note || undefined);
+    }
     case 'theme':
       if (v[0] === '_custom') return interaction.showModal(colorModal(p));
       p.theme = v[0];
@@ -689,6 +706,7 @@ async function onModal(interaction) {
   const p = d.data.profile;
   let note = null;
 
+  if (what === 'tagsearch') profileTags.handleSearchModal(d, interaction.fields.getTextInputValue('q'));
   if (what === 'text') {
     p.displayName = interaction.fields.getTextInputValue('name').trim() || null;
     p.tagline = interaction.fields.getTextInputValue('tagline').trim() || null;

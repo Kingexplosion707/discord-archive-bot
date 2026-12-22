@@ -31,6 +31,21 @@ function dayKey(date, tz) {
 }
 const monthKey = (day) => day.slice(0, 7);
 
+const hourFmtCache = new Map();
+// Hour of day (0-23) for a timestamp in a time zone.
+function localHour(ms, tz) {
+  let fmt = hourFmtCache.get(tz);
+  if (!fmt) {
+    try {
+      fmt = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', hourCycle: 'h23' });
+    } catch {
+      fmt = new Intl.DateTimeFormat('en-GB', { timeZone: 'UTC', hour: '2-digit', hourCycle: 'h23' });
+    }
+    hourFmtCache.set(tz, fmt);
+  }
+  return parseInt(fmt.format(new Date(ms)), 10) || 0;
+}
+
 function addDays(day, n) {
   const d = new Date(`${day}T12:00:00Z`);
   d.setUTCDate(d.getUTCDate() + n);
@@ -132,6 +147,13 @@ function record(stats, anilistId, activities, tz, extra = []) {
     }
     const tagsForStats = sm.tg || [];
     const freaky = sm.fr ?? (isFreaky(null, media.genres) ? 1 : 0);
+
+    // Habit counters for profile tags (lifetime, tiny): episodes watched
+    // between midnight and 5am local time, and rewatched episodes.
+    if (eps > 0) {
+      if (localHour(act.createdAt * 1000, tz) < 5) su.night = (su.night || 0) + eps;
+      if (status.includes('rewatch')) su.rewatch = (su.rewatch || 0) + eps;
+    }
 
     const d = su.days[day] || [0, 0, 0, {}];
     if (d.length < 4) d.push(...[0, 0, 0, {}].slice(d.length));

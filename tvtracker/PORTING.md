@@ -32,6 +32,14 @@ AniTracker commit that was ported.
   `TV_DATA_FILE` folder, `features/activityPost.js` (watch time line; no episode bar for movies),
   `moreInfo.js` (movie runtime, IMDb button), `features/statsEngine.js` (110/42 minute defaults),
   `dashboard/routes.js` (never send sign-in tokens), `changelog.js` (TV Tracker wording).
+- `index.js` (since a229c4a): the global "Most watched" counter also counts `f.synthetic`
+  (Simkl list changes) once per account per poll; the welcome and missing-permission DM
+  say TV Tracker and name the bot's own role.
+- `features/profileTags.js`: the movie and TV tag catalog (genres, networks, eras, movies vs
+  shows) read from `getTasteProfile` (Simkl library counts in `catalog.js`, `tasteOf`).
+  Upstream tag changes: port the mechanics, keep this catalog. `features/welcome.js`: Simkl steps.
+- `simkl.js`: `runBackground` spaces the poll's requests (AniList's rate-limit reserve has no
+  Simkl equivalent). `features/tags.js` `searchUrl` links genres to a Simkl search.
 - `commands.js`: `/find` (not `/anime`; no `airing`, no `vibe`; movie/TV genre choices),
   `/mostrecommended` (not `/recommendanimes`), no `/favorites`, option `title` (not `anime`),
   `/track user:`, `/mute`.

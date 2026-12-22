@@ -56,7 +56,13 @@ function parseCookies(req) {
     if (idx === -1) continue;
     const key = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
-    out[key] = decodeURIComponent(val);
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      // Ignore malformed cookies instead of turning an unauthenticated request
+      // into a server error.
+      continue;
+    }
   }
   return out;
 }

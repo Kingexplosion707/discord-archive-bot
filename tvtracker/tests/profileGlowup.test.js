@@ -43,9 +43,11 @@ test('18+ cover defaults to a spoiler attachment, "hide" drops it', () => {
   assert.equal(blur.spoilerUrl, 'https://img.example/c.jpg');
   const e = blur.embeds[0].toJSON();
   assert.ok(!e.image && !e.thumbnail);
-  assert.match(e.author.name, /sep 🔥 2 \| @sep_dc/);
+  // a229c4a: the @handle left the author line (the quiet ping says who it
+  // is) and the status moved to the footer, in quotes.
+  assert.equal(e.author.name, 'sep 🔥 2');
   assert.match(e.author.url, /simkl\.com/);
-  assert.match(e.description, /💬 losing to my backlog/);
+  assert.match(e.footer.text, /💬 “losing to my backlog”/);
   assert.match(e.description, /🕒/); // TV Tracker's watch time line stays
   const hide = activityPost.buildActivityPost({ ...base, cfg: { mature: 'hide' } });
   assert.equal(hide.spoilerUrl, null);
