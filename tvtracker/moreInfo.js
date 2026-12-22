@@ -89,7 +89,7 @@ function truncate(text, max) {
  */
 function buildMoreInfo(media, extra = {}) {
   const ui = require('./features/ui');
-  const { pickTags } = require('./features/tags');
+  const { pickTags, searchUrl } = require('./features/tags');
   const isManga = media.type === 'MANGA';
   const title = titleOf(media);
   const color = hexToInt(media.coverImage?.color) || DEFAULT_COLOR;
@@ -148,7 +148,7 @@ function buildMoreInfo(media, extra = {}) {
   children.push(ui.text(facts.join('\n')));
 
   const tags = pickTags(media.tags, media.genres, 6, { minRank: 50 });
-  if (tags.length) children.push(ui.text(`🏷️ ${tags.map((t) => `\`${t}\``).join(' ')}`));
+  if (tags.length) children.push(ui.text(`🏷️ ${tags.map((t) => `[${ui.esc(t)}](${searchUrl(t)})`).join(' ')}`));
 
   // Main cast: portraits side by side.
   const cast = (media.characters?.edges || []).filter((e) => e.node);

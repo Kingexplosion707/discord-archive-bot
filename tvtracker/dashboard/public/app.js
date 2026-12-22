@@ -204,9 +204,9 @@ async function renderOverview() {
   const stats = document.getElementById('overview-stats');
   stats.innerHTML = '';
   const cards = [
-    ['Servers', data.totalServers],
-    ['Tracked Users', data.totalTrackedUsers],
-    ['Linked Accounts', data.linkedAccounts ?? 0],
+    ['Connected Servers', data.totalServers],
+    ['Tracked Simkl Accounts', data.totalTrackedUsers],
+    ['Linked Discord Accounts', data.linkedAccounts ?? 0],
     ['Custom Profiles', data.profiles ?? 0],
     ['Reviews', data.reviews ?? 0],
     ['Recommend Votes', data.totalRecommendations],

@@ -47,6 +47,24 @@ function commonQuery(extra = {}) {
   }).toString();
 }
 
+// Background work (the poll loop) runs inside runBackground(). Its requests
+// go out a little apart, so a person pressing a button or running a command
+// never waits behind a poll that fired dozens of requests at once. Requests
+// made outside runBackground() (commands, buttons) skip this.
+const { AsyncLocalStorage } = require('node:async_hooks');
+const backgroundScope = new AsyncLocalStorage();
+const runBackground = (fn) => backgroundScope.run({ background: true }, fn);
+const isBackground = () => Boolean(backgroundScope.getStore()?.background);
+const BG_GAP_MS = 300; // minimum spacing between background requests
+let nextBackgroundAt = 0;
+
+async function waitForBackground() {
+  const now = Date.now();
+  const at = Math.max(now, nextBackgroundAt);
+  nextBackgroundAt = at + BG_GAP_MS; // reserve this slot before waiting
+  if (at > now) await new Promise((r) => setTimeout(r, at - now));
+}
+
 // One request, never throwing on a normal "no" answer. A 429 is retried once
 // after the wait Simkl asks for. Errors from the network come back as SimklError.
 async function request(url, { method = 'GET', token, form, json, retryOn429 = true } = {}) {
@@ -61,12 +79,18 @@ async function request(url, { method = 'GET', token, form, json, retryOn429 = tr
     body = JSON.stringify(json);
   }
 
+  if (isBackground()) await waitForBackground();
+  const t0 = Date.now();
   let res;
   try {
     res = await fetch(url, { method, headers, body, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
   } catch (err) {
     throw new SimklError(`Simkl didn't answer (${err.name === 'TimeoutError' ? 'timed out' : err.message})`);
   }
+
+  // Diagnostics only: shows when Simkl itself is slow.
+  const took = Date.now() - t0;
+  if (took > 3000) console.warn(`[simkl] slow request: ${(took / 1000).toFixed(1)}s (status ${res.status})`);
 
   if (res.status === 429 && retryOn429) {
     const wait = Math.min(parseInt(res.headers.get('retry-after'), 10) || 10, 60);
@@ -311,6 +335,8 @@ async function getAccount(token) {
 }
 
 module.exports = {
+  runBackground,
+  isBackground,
   SimklError,
   isConfigured,
   posterUrl,
@@ -327,4 +353,5 @@ module.exports = {
   pollDeviceLogin,
   refreshLogin,
   getAccount,
+  _test: { request },
 };

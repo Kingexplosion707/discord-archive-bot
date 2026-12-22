@@ -99,6 +99,7 @@ function defaults() {
       layout: 'classic',
       sections: [...DEFAULT_SECTIONS],
       featuredReviewId: null,
+      tags: [], // picked profile tag keys (max 5) — see features/profileTags.js
       customizedAt: null,
     },
     activity: { style: 'full', color: 'cover', show: [...DEFAULT_ACTIVITY_FIELDS] },
@@ -107,6 +108,7 @@ function defaults() {
     // Muted categories (features/categories.js): posts = not posted, still
     // counted; track = not posted and not counted in stats at all.
     mutes: { posts: [], track: [] },
+    earnedTags: {}, // profile tags unlocked: { key: ISO date | 'grant' }
     favorites: [],
     watchlist: [],
     recommendations: [],

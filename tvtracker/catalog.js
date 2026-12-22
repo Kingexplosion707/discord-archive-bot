@@ -371,6 +371,61 @@ async function getProfileSnapshot(simklId) {
   };
 }
 
+// Taste counts for profile tags, from someone's Simkl library: how many titles
+// they've watched in each genre, on each TV network, from each era, and how
+// many movies and shows. Same job as AniTracker's getTasteProfile (which read
+// AniList's list statistics); things Simkl doesn't have (studios, favourite
+// characters, manga) come back as zero. Pure, so it can be tested.
+function tasteOf(items) {
+  const genres = new Map();
+  const networks = new Map();
+  const decades = new Set();
+  const before = { 1980: 0, 1990: 0, 2000: 0 };
+  const titles = [];
+  let movies = 0;
+  let shows = 0;
+  for (const item of items || []) {
+    // Only what they've actually started: plan-to-watch doesn't count.
+    const seen = item.kind === 'movie' ? item.listStatus === 'completed' || Boolean(item.watchedAt) : (item.watchedEpisodes || 0) > 0 || item.listStatus === 'completed';
+    if (!seen) continue;
+    if (item.kind === 'movie') movies += 1;
+    else shows += 1;
+    if (item.title) titles.push(String(item.title));
+    for (const g of item.genres || []) {
+      const key = String(g).toLowerCase();
+      genres.set(key, (genres.get(key) || 0) + 1);
+    }
+    if (item.network) {
+      const key = String(item.network).toLowerCase();
+      networks.set(key, (networks.get(key) || 0) + 1);
+    }
+    const year = Number(item.year);
+    if (year > 1800) {
+      decades.add(Math.floor(year / 10));
+      for (const y of Object.keys(before)) if (year < Number(y)) before[y] += 1;
+    }
+  }
+  return {
+    genres,
+    networks,
+    networkCount: networks.size,
+    decades: decades.size,
+    before1980: before[1980],
+    before1990: before[1990],
+    before2000: before[2000],
+    movies,
+    shows,
+    titles, // everything they've watched (for tags like "Breaking Bad Graduate")
+    favTitles: [],
+  };
+}
+
+async function getTasteProfile(simklId) {
+  const found = await accountFor(simklId);
+  if (!found) return null;
+  return tasteOf(await libraryOf(simklId));
+}
+
 function fuzzyInt(date) {
   return date.getUTCFullYear() * 10000 + (date.getUTCMonth() + 1) * 100 + date.getUTCDate();
 }
@@ -457,6 +512,7 @@ async function searchMedia(query, perPage = 10) {
 
 module.exports = {
   init,
+  runBackground: simkl.runBackground,
   encodeId,
   decodeId,
   idFromKey,
@@ -475,6 +531,8 @@ module.exports = {
   getMediaRelations,
   getMediaDetails,
   getProfileSnapshot,
+  tasteOf,
+  getTasteProfile,
   getCompletedBetween,
   getTrendingMedia,
   getRandomMedia,

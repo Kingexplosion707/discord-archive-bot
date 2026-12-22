@@ -69,4 +69,9 @@ function isFreaky(tags, genres) {
   return (tags || []).some((t) => FREAKY_TAGS.has(t.name) && (t.rank || 0) >= 60);
 }
 
-module.exports = { pickTags, statTags, isFreaky, FREAKY_GENRES };
+// Where a genre links to: a Simkl search for it.
+function searchUrl(name) {
+  return `https://simkl.com/search/?type=all&q=${encodeURIComponent(String(name || ''))}`;
+}
+
+module.exports = { pickTags, statTags, isFreaky, searchUrl, FREAKY_GENRES };

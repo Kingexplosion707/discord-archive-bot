@@ -60,6 +60,11 @@ function getProfileSnapshot(simklId) {
   return catalog.getProfileSnapshot(simklId);
 }
 
+// Genre / network / era counts for profile tags (null when Simkl can't answer).
+function getTasteProfile(simklId) {
+  return catalog.getTasteProfile(simklId);
+}
+
 function getCompletedBetween(simklId, fromInt, toInt) {
   return catalog.getCompletedBetween(simklId, fromInt, toInt);
 }
@@ -89,6 +94,7 @@ module.exports = {
   getMediaLite,
   getMediaBatch,
   getProfileSnapshot,
+  getTasteProfile,
   getCompletedBetween,
   getOpenings,
   getTrending,

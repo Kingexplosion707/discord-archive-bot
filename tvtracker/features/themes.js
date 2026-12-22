@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const https = require('https');
 const dns = require('dns').promises;
 const net = require('net');
 const { getMediaLite } = require('./media');
@@ -189,42 +190,110 @@ async function paintFeaturedBanner(imageUrl, bg, accent) {
 // Downloads an image a user pointed us at. Only public https hosts, with a
 // size cap and timeout, so a banner link can't be used to poke at internal
 // addresses or exhaust memory.
-const MAX_DOWNLOAD = 15 * 1024 * 1024;
+const MAX_DOWNLOAD = 8 * 1024 * 1024;
+const MAX_IMAGE_REDIRECTS = 3;
+
 function isPrivateIp(ip) {
   if (net.isIPv4(ip)) {
     const [a, b] = ip.split('.').map(Number);
-    return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
+    return (
+      a === 0 || a === 10 || a === 127 || a >= 224 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && (b === 0 || b === 168)) ||
+      (a === 198 && (b === 18 || b === 19 || b === 51)) ||
+      (a === 203 && b === 0)
+    );
   }
-  const v = ip.toLowerCase();
-  return v === '::1' || v.startsWith('fc') || v.startsWith('fd') || v.startsWith('fe80') || v.startsWith('::ffff:127.') || v.startsWith('::ffff:10.') || v.startsWith('::ffff:192.168.');
+  if (!net.isIPv6(ip)) return true;
+  const v = ip.toLowerCase().split('%')[0];
+  // Permit only globally-routable IPv6 unicast (2000::/3). This also
+  // excludes loopback, link-local, ULA, multicast and IPv4-mapped ranges.
+  const first = parseInt(v.split(':')[0] || '0', 16);
+  return !(first >= 0x2000 && first <= 0x3fff);
+}
+
+async function validatePublicImageUrl(value) {
+  if (typeof value !== 'string' || value.length > 2048) throw new Error('invalid image URL');
+  const u = new URL(value);
+  if (u.protocol !== 'https:' || u.username || u.password || (u.port && u.port !== '443')) {
+    throw new Error('only public HTTPS image URLs on port 443 are allowed');
+  }
+  const host = u.hostname.toLowerCase().replace(/\.$/, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost') ||
+      host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.test')) {
+    throw new Error('blocked host');
+  }
+  const addrs = net.isIP(host) ? [{ address: host }] : await dns.lookup(host, { all: true, verbatim: true });
+  if (!addrs.length || addrs.some((x) => isPrivateIp(x.address))) throw new Error('blocked address');
+  return u;
+}
+
+function requestPinnedImage(u, address) {
+  return new Promise((resolve, reject) => {
+    const req = https.request({
+      protocol: 'https:',
+      hostname: u.hostname,
+      port: 443,
+      path: `${u.pathname}${u.search}`,
+      method: 'GET',
+      servername: u.hostname,
+      rejectUnauthorized: true,
+      signal: AbortSignal.timeout(12000),
+      headers: { 'User-Agent': 'TV TrackerBot/1.0', Accept: 'image/*' },
+      // Pin the already-vetted DNS answer. This prevents a second DNS lookup
+      // from resolving to a private address after validation (DNS rebinding).
+      lookup: (_hostname, _options, callback) => callback(null, address, net.isIPv6(address) ? 6 : 4),
+    }, (res) => resolve({ req, res }));
+    req.on('error', reject);
+    req.end();
+  });
 }
 
 async function fetchUserImage(url) {
-  const u = new URL(url);
-  if (u.protocol !== 'https:') throw new Error('https only');
-  const host = u.hostname;
-  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) throw new Error('blocked host');
-  const addrs = net.isIP(host) ? [{ address: host }] : await dns.lookup(host, { all: true });
-  if (addrs.some((x) => isPrivateIp(x.address))) throw new Error('blocked address');
-  const res = await fetch(url, { signal: AbortSignal.timeout(12000), redirect: 'follow', headers: { 'User-Agent': 'TV TrackerBot/1.0', Accept: 'image/*' } });
-  if (!res.ok) throw new Error(`image ${res.status}`);
-  const type = res.headers.get('content-type') || '';
-  if (!/^image\//i.test(type)) throw new Error(`not an image (${type || 'unknown'})`);
-  if (Number(res.headers.get('content-length') || 0) > MAX_DOWNLOAD) throw new Error('image too large');
-  const reader = res.body.getReader();
-  const chunks = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.length;
-    if (size > MAX_DOWNLOAD) {
-      reader.cancel().catch(() => {});
+  let current = await validatePublicImageUrl(url);
+  for (let redirects = 0; redirects <= MAX_IMAGE_REDIRECTS; redirects++) {
+    const host = current.hostname.toLowerCase().replace(/\.$/, '');
+    const addrs = net.isIP(host) ? [{ address: host }] : await dns.lookup(host, { all: true, verbatim: true });
+    if (!addrs.length || addrs.some((x) => isPrivateIp(x.address))) throw new Error('blocked address');
+    const { res } = await requestPinnedImage(current, addrs[0].address);
+
+    if ([301, 302, 303, 307, 308].includes(res.statusCode)) {
+      const location = res.headers.location;
+      res.resume();
+      if (!location || redirects === MAX_IMAGE_REDIRECTS) throw new Error('too many or invalid image redirects');
+      current = await validatePublicImageUrl(new URL(location, current).toString());
+      continue;
+    }
+
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      res.resume();
+      throw new Error(`image ${res.statusCode}`);
+    }
+    const type = String(res.headers['content-type'] || '');
+    if (!/^image\/(?:png|jpeg|gif|webp|avif)(?:\s*;|$)/i.test(type)) {
+      res.resume();
+      throw new Error('unsupported image type');
+    }
+    const length = Number(res.headers['content-length'] || 0);
+    if (length > MAX_DOWNLOAD) {
+      res.resume();
       throw new Error('image too large');
     }
-    chunks.push(value);
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of res) {
+      size += chunk.length;
+      if (size > MAX_DOWNLOAD) {
+        res.destroy();
+        throw new Error('image too large');
+      }
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks, size);
   }
-  return Buffer.concat(chunks.map((c) => Buffer.from(c)));
+  throw new Error('too many image redirects');
 }
 
 async function fetchBuffer(url, timeout = 8000) {
@@ -478,6 +547,8 @@ let cacheBytes = 0;
 async function cachedBanner(key, paint) {
   if (bannerCache.has(key)) return bannerCache.get(key);
   if (inflight.has(key)) return inflight.get(key);
+  // Public image endpoints must not permit unlimited concurrent expensive renders.
+  if (inflight.size >= 20) throw new Error('image renderer is busy');
   const p = paint()
     .then((buf) => {
       bannerCache.set(key, buf);
@@ -591,6 +662,15 @@ function diskPut(key, out) {
     fs.mkdirSync(DISK_DIR, { recursive: true });
     const h = crypto.createHash('sha1').update(key).digest('hex');
     fs.writeFileSync(path.join(DISK_DIR, `${h}.${out.type}`), out.buf);
+    // Bound persistent cache growth from arbitrary public header URLs/IDs.
+    const files = fs.readdirSync(DISK_DIR)
+      .map((name) => {
+        const file = path.join(DISK_DIR, name);
+        try { return { file, mtime: fs.statSync(file).mtimeMs }; } catch { return null; }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.mtime - a.mtime);
+    for (const stale of files.slice(200)) fs.unlinkSync(stale.file);
   } catch {
     /* ignore */
   }

@@ -30,6 +30,7 @@ const {
 const {
   getRecentActivities,
   getRecentFeed,
+  runBackground,
   getMediaTags,
   getMediaById,
   getMediaRelations,
@@ -37,7 +38,7 @@ const {
 } = require('./catalog');
 const catalog = require('./catalog');
 const simkl = require('./simkl');
-const { getDominantColor, DEFAULT_COLOR } = require('./imageColor');
+const { getCoverColor, DEFAULT_COLOR } = require('./imageColor');
 const { buildDashboardRouter } = require('./dashboard/routes');
 // Simkl sign-in is a short code entered on simkl.com (no web callback, no link).
 const isOAuthConfigured = () => simkl.isConfigured();
@@ -51,6 +52,8 @@ const { setup: setupFeatures } = require('./features/ctx');
 const ui = require('./features/ui');
 const social = require('./features/social');
 const statsEngine = require('./features/statsEngine');
+const globalWatchStats = require('./features/globalWatchStats');
+const noticeCooldown = require('./features/noticeCooldown');
 const { paletteFor, buildBannerRouter } = require('./features/themes');
 const socialCommands = require('./features/commandsSocial');
 const profileFeature = require('./features/profile');
@@ -71,6 +74,9 @@ const nudge = require('./features/nudge');
 const serverSettings = require('./features/serverSettings');
 const ratings = require('./features/ratings');
 const watched = require('./features/watched');
+const welcome = require('./features/welcome');
+const presence = require('./features/presence');
+const communityStats = require('./features/communityStats');
 
 const POLL_INTERVAL_MS = (parseInt(process.env.POLL_MINUTES, 10) || 3) * 60 * 1000;
 const ANIME_ROLE_NAME = (process.env.PING_ROLE_NAME || 'tv').toLowerCase(); // server role pinged on relaunch
@@ -164,6 +170,7 @@ setupFeatures({
   respond,
   signInUrlFor,
   isOAuthConfigured,
+  announceRating: (...args) => announceRating(...args),
   setLiveActivity: (data, account, on, by) => setLiveActivity(data, account, on, by),
   applyRecommendVote: (...args) => applyRecommendVote(...args),
   buildActivityPreview: (...args) => buildActivityPreview(...args),
@@ -187,7 +194,19 @@ client.on(Events.ShardResume, (id) => console.log(`[discord] shard ${id} resumed
  * ------------------------------------------------------------------------- */
 const PORT = process.env.PORT || 3000;
 const app = express();
+// Render terminates TLS at its edge proxy. Trust that single proxy hop so
+// req.ip reflects the real client for dashboard login throttling.
+app.set('trust proxy', 1);
 app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'");
+  if (req.secure) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  next();
+});
 
 app.get('/', (req, res) => {
   res.type('text/plain').send('TV Tracker is running.');
@@ -350,6 +369,7 @@ client.once(Events.ClientReady, async () => {
   const data = await loadData();
   isPaused = data.botPaused;
   if (isPaused) console.log('Polling starting in PAUSED state (resume from the dashboard to enable it).');
+  presence.start(client); // status = days until the weekly recap
   pollAllGuilds();
   setInterval(pollAllGuilds, POLL_INTERVAL_MS);
   notifyRelaunch();
@@ -411,6 +431,40 @@ async function missingChannelPermsFresh(channel) {
 
 function prettyPerm(name) {
   return name.replace(/([a-z])([A-Z])/g, '$1 $2');
+}
+
+// Can't post anywhere? Tell the server owner once, by DM, exactly what's
+// missing and how to fix it (the bot can't speak in the server itself).
+// Best-effort: owners with DMs closed are simply skipped.
+async function dmOwnerMissingPerms(guild, where, missing, guildData = null) {
+  const data = guildData ? null : await loadData();
+  const record = guildData || ensureGuildData(data, guild.id);
+  // Persist the attempt before any network call. This prevents welcome and
+  // polling paths (or a failed DM) from retrying on every poll/restart.
+  if (!noticeCooldown.claim(record)) return false;
+  if (!guildData) await saveData();
+  try {
+    const owner = await guild.fetchOwner();
+    const list = missing.map(prettyPerm).join(', ');
+    // TV Tracker runs inside another bot, so name the role it actually has.
+    const roleName = guild.members.me?.roles?.botRole?.name || client.user?.username || 'the bot';
+    await owner.send({
+      content: [
+        `👋 Hi! I post **TV Tracker** movie and TV updates in **${guild.name}**, but I can't post ${where}.`,
+        `I'm missing these permissions: **${list}**.`,
+        '',
+        `**To fix it:** Server Settings → Roles → **${roleName}** → turn those permissions on.`,
+        `If that role already has them, check the channel itself: channel settings → Permissions → **${roleName}**.`,
+        '',
+        'Once that\'s done, run `/setchannel` in the channel you want updates in. Nothing else to do!',
+      ].join('\n'),
+      allowedMentions: { parse: [] },
+    });
+    return true;
+  } catch (e) {
+    console.warn(`Couldn't DM the owner of ${guild.name} about missing permissions: ${e.message}`);
+    return true; // the attempt timestamp was recorded even if delivery failed
+  }
 }
 
 // Replies (or edits a deferred reply) without ever throwing — an expired
@@ -499,24 +553,19 @@ async function notifyRelaunch() {
 client.on(Events.GuildCreate, async (guild) => {
   try {
     console.log(`Joined server: ${guild.name} (${guild.id})`);
-    const channel = guild.systemChannel;
-    if (!channel || (await missingChannelPermsFresh(channel)).length) return;
-    const payload = ui.notice({
-      label: '✦ TV Tracker',
-      title: 'Thanks for adding TV Tracker!',
-      thumbnail: client.user.displayAvatarURL({ size: 256, extension: 'png' }),
-      body: [
-        'I post Simkl activity — episodes watched, chapters read, status changes — right here, plus weekly & monthly server recaps.',
-        '',
-        '**Quick start**',
-        '`/serversettings` — admins: pick the channel, recaps, leaderboards and more',
-        '`/track user:@someone` — post a signed-in person’s watches',
-        '`/signin` — link your own Simkl (you’ll be tracked here automatically)',
-        '`/profile` · `/settings` — your own customizable movie & TV profile',
-        '`/help` — everything else',
-      ].join('\n'),
-    });
-    await channel.send(payload);
+    // Three-step tutorial: system channel if I can post there, else the first
+    // channel I can write in. Refresh my own member first: the bot doesn't get
+    // updates about its own roles, so the cache can be missing a fresh role.
+    await guild.members.fetchMe({ force: true }).catch(() => null);
+    const channel = welcome.pickChannel(guild, (c) => missingWith(c, guild.members.me).length === 0);
+    if (!channel) {
+      console.warn(`No channel to welcome ${guild.name} in (no permission anywhere).`);
+      const data = await loadData();
+      await dmOwnerMissingPerms(guild, 'in any channel', REQUIRED_CHANNEL_PERMS.map(([name]) => name), ensureGuildData(data, guild.id));
+      await saveData();
+      return;
+    }
+    await channel.send(welcome.welcomePayload(client));
   } catch (e) {
     console.error('Failed to send welcome message:', e.message);
   }
@@ -525,7 +574,20 @@ client.on(Events.GuildCreate, async (guild) => {
 /* ---------------------------------------------------------------------------
  * Interaction router
  * ------------------------------------------------------------------------- */
-client.on(Events.InteractionCreate, (interaction) => dispatchInteraction(interaction));
+// Logs any command/button that takes over 3 seconds, so slow ones show up in
+// the Render logs with their name (it only measures — nothing else changes).
+client.on(Events.InteractionCreate, async (interaction) => {
+  const started = Date.now();
+  try {
+    await dispatchInteraction(interaction);
+  } finally {
+    const ms = Date.now() - started;
+    if (ms > 3000) {
+      const what = interaction.commandName ? `/${interaction.commandName}` : interaction.customId || interaction.type;
+      console.warn(`[slow] ${what} took ${(ms / 1000).toFixed(1)}s`);
+    }
+  }
+});
 
 async function dispatchInteraction(interaction) {
   try {
@@ -1425,7 +1487,7 @@ async function handleHelp(interaction) {
     ['⭐ Ratings & search', ['`/rate` — score any movie or show 1-10 · `/ratings` — server top rated, someone’s page, or one title', '`/watched` — who here watched a title, what someone watched, or search the server’s history']],
     ['📊 Stats & community', ['`/stats` — month, lifetime, streaks · `/recap` — monthly recap', '`/leaderboard` — server boards · `/mostrecommended` — most recommended (and who voted)', '-# Weekly + monthly server recaps post automatically; your personal recap arrives by DM on the 1st']],
     ['💬 Other', ['`/feedback` — rate TV Tracker & tell the developer anything', '`/update` — post an update notice silently *(Manage Server)*']],
-    ['🔘 On activity posts', ['🤍 Like · ⭐ Rate · ✍️ Review · 🗂️ Save to a list · 📊 More info — replies only you can see', 'React to a post and its owner gets a private DM']],
+    ['🔘 On activity posts', ['🤍 Like · ✍️ Review · 🗂️ Save to a list · 📊 Info — replies only you can see', 'React to a post and its owner gets a private DM']],
   ];
   const children = [ui.row(['-# ✦ TV TRACKER', '## Commands & buttons', '-# Everything TV Tracker can do'], client.user.displayAvatarURL({ size: 256, extension: 'png' }))];
   for (const [title, lines] of sections) {
@@ -1819,10 +1881,8 @@ async function handleMoreInfoButton(interaction, mediaId) {
  * Activity post building (layout lives in features/activityPost.js)
  * ------------------------------------------------------------------------- */
 function postRow(rootId, infoMediaId, likeCount = 0) {
-  return activityPost.postButtons(rootId, infoMediaId, { likeCount, rateLabel: POST_RATE_BUTTON });
+  return activityPost.postButtons(rootId, infoMediaId, { likeCount });
 }
-// The ⭐ Rate button on posts (part of the ratings feature).
-const POST_RATE_BUTTON = true;
 
 function getPopularityRank(rankings) {
   if (!rankings) return null;
@@ -1882,21 +1942,49 @@ async function resolveSeasonInfo(mediaId, fallbackTitle, fallbackSiteUrl, mediaT
   return result;
 }
 
-// Simkl gives most covers a colour; only decode the image when it doesn't.
+// The side-bar colour: worked out from the poster itself (what covers most of
+// the picture — see imageColor.js). A colour stored on the media is only the
+// fallback for when the image can't be read.
 async function coverColor(media) {
-  const hex = media?.coverImage?.color;
-  if (typeof hex === 'string' && /^#?[0-9a-f]{6}$/i.test(hex)) return parseInt(hex.replace('#', ''), 16);
   const cover = media?.coverImage || {};
-  return getDominantColor(cover.medium || cover.large || cover.extraLarge);
+  const picked = await getCoverColor(cover.medium || cover.large || cover.extraLarge).catch(() => null);
+  if (typeof picked === 'number') return picked;
+  const hex = cover.color;
+  if (typeof hex === 'string' && /^#?[0-9a-f]{6}$/i.test(hex)) return parseInt(hex.replace('#', ''), 16);
+  return DEFAULT_COLOR;
+}
+
+// "Sep rated Orange 9/10." — a short, quiet line in the server's feed channel
+// when someone rates something for the first time (not on edits). Skipped for
+// private profiles and for people hiding their recent activity.
+async function announceRating({ userId, guildId, title, score }) {
+  try {
+    if (!guildId || !title) return;
+    const [data, soc] = await Promise.all([loadData(), loadSocial()]);
+    const channelId = data.guilds?.[guildId]?.channelId;
+    if (!channelId) return;
+    const u = social.peekUser(soc, userId);
+    if (u.privacy.profile === 'private' || u.privacy.hide.includes('activity')) return;
+    const channel = await client.channels.fetch(channelId).catch(() => null);
+    if (!channel || missingChannelPerms(channel).length) return;
+    const name = social.anilistFor(data, userId)?.name || (await client.users.fetch(userId).catch(() => null))?.username || 'Someone';
+    await channel.send({
+      content: `⭐ ${ui.esc(ui.clip(name, 40))} rated ${ui.esc(ui.clip(title, 80))} ${score}/10.`,
+      allowedMentions: { parse: [] },
+      flags: MessageFlags.SuppressNotifications,
+    });
+  } catch (e) {
+    console.warn('Rating announcement failed:', e.message);
+  }
 }
 
 async function buildPostPayload({ username, avatarUrl = null, activity, seasonInfo, look, ownerId, mentionId, streak, cfg, guildId = null, likeCount = 0, preview = false, discordId = null }) {
   const color = activity.media ? await coverColor(activity.media).catch(() => DEFAULT_COLOR) : DEFAULT_COLOR;
-  const extra = postExtras ? await postExtras({ activity, seasonInfo, cfg, guildId }).catch(() => ({})) : {};
-  // Their Discord @handle for the author line.
-  const who = discordId || ownerId || mentionId;
-  const discordUser = who ? client.users.cache.get(who) || (await client.users.fetch(who).catch(() => null)) : null;
-  const { spoilerUrl, ...payload } = activityPost.buildActivityPost({ username, avatarUrl, activity, streak, seasonInfo, look, ownerId, mentionId, color, cfg, likeCount, preview, rateLabel: POST_RATE_BUTTON, discordName: discordUser?.username || null, ...extra });
+  const communityLine = await communityLineFor(activity, seasonInfo).catch((e) => {
+    console.warn('Community stats failed:', e.message);
+    return '';
+  });
+  const { spoilerUrl, ...payload } = activityPost.buildActivityPost({ username, avatarUrl, activity, streak, seasonInfo, look, ownerId, mentionId, color, cfg, likeCount, preview, communityLine });
   // 18+ cover as a Discord spoiler (click to reveal), attached to the message.
   if (spoilerUrl) {
     try {
@@ -1911,8 +1999,18 @@ async function buildPostPayload({ username, avatarUrl = null, activity, seasonIn
   }
   return payload;
 }
-// Extra post details: the server's community rating ("👥 8.3 here (4)").
-const postExtras = (args) => ratings.postExtras(args);
+// What TV Tracker users did with this title (watching / watched / reviews /
+// likes / rating) for the line under the poster. Counts every season.
+async function communityLineFor(activity, seasonInfo) {
+  if (activity?.__typename !== 'ListActivity' || !activity.media) return '';
+  const rootId = seasonInfo?.rootId || activity.media.id;
+  const ids = new Set([activity.media.id, rootId]);
+  if (activity.media.type === 'ANIME') {
+    for (const id of await getFranchiseSeasonIds(rootId).catch(() => [])) ids.add(id);
+  }
+  const [core, soc, st] = await Promise.all([loadData(), loadSocial(), loadStats()]);
+  return communityStats.lineFor({ core, soc, st, ids, rootId });
+}
 
 /* ---------------------------------------------------------------------------
  * Poller
@@ -1928,7 +2026,7 @@ async function pollAllGuilds() {
   pollRunning = true;
   const started = Date.now();
   try {
-    await pollOnce();
+    await runBackground(pollOnce); // background: leaves Simkl headroom for commands
   } catch (e) {
     console.error('Poll failed:', e.stack || e.message);
   } finally {
@@ -2017,6 +2115,55 @@ async function pollOnce() {
   }
 
   // 3) Stats & streaks — recorded even when posting is off.
+  // Global All-Time Watches counts each observed update once per Simkl
+  // account. The per-account high-water mark avoids cross-server duplicates
+  // without an ever-growing event ledger, and is independent of Discord sends.
+  globalWatchStats.seed(data);
+  let watchesChanged = false;
+  for (const [anilistId, f] of feeds) {
+    const { baseline, events } = globalWatchStats.pending(data, anilistId, f.activities);
+    if (baseline) watchesChanged = true;
+    let processedThrough = Number(data.watchStatLastActivityId[String(anilistId)]) || 0;
+    for (const activity of events) {
+      if (activity.__typename === 'ListActivity' && activity.media?.type === 'ANIME') {
+        try {
+          const seasonInfo = await resolveSeasonInfo(activity.media.id, titleOf(activity.media), activity.media.siteUrl, activity.media.type);
+          globalWatchStats.add(data, seasonInfo.rootId, {
+            title: seasonInfo.rootTitle,
+            siteUrl: seasonInfo.rootSiteUrl,
+            cover: activity.media.coverImage?.large,
+          });
+          watchesChanged = true;
+        } catch (e) {
+          console.warn(`Failed counting activity ${activity.id} for ${anilistId}:`, e.message);
+          break; // retry this activity next poll; don't move past the gap
+        }
+      }
+      processedThrough = Number(activity.id) || processedThrough;
+    }
+    if (processedThrough > (Number(data.watchStatLastActivityId[String(anilistId)]) || 0)) {
+      globalWatchStats.advance(data, anilistId, processedThrough);
+      watchesChanged = true;
+    }
+    // Simkl has no activity stream: every watch arrives as a list change
+    // (features/feed.js), worked out once per account per poll. Count each
+    // one here, so the total is the same however many servers post it.
+    for (const activity of f.synthetic || []) {
+      if (activity.__typename !== 'ListActivity' || !activity.media) continue;
+      try {
+        const seasonInfo = await resolveSeasonInfo(activity.media.id, titleOf(activity.media), activity.media.siteUrl, activity.media.type);
+        globalWatchStats.add(data, seasonInfo.rootId, {
+          title: seasonInfo.rootTitle,
+          siteUrl: seasonInfo.rootSiteUrl,
+          cover: activity.media.coverImage?.large,
+        });
+        watchesChanged = true;
+      } catch (e) {
+        console.warn(`Failed counting a Simkl update for ${anilistId}:`, e.message);
+      }
+    }
+  }
+  if (watchesChanged) coreChanged = true;
   let statsChanged = false;
   for (const [anilistId, f] of feeds) {
     try {
@@ -2044,6 +2191,9 @@ async function pollOnce() {
         warnedChannels.add(channel.id);
         console.warn(`Can't post in #${channel.name} (${guildId}) — missing ${missing.join(', ')}. Skipping until fixed.`);
       }
+      // DM the owner about it, at most once a week per server (saved, so restarts don't repeat it).
+      const guild = client.guilds.cache.get(guildId);
+      if (guild && await dmOwnerMissingPerms(guild, `in #${channel.name}`, missing, guildData)) changed = true;
       continue;
     }
     warnedChannels.delete(channel.id);
@@ -2121,13 +2271,6 @@ async function pollOnce() {
           let seasonInfo = null;
           if (activity.__typename === 'ListActivity' && activity.media) {
             seasonInfo = await resolveSeasonInfo(activity.media.id, titleOf(activity.media), activity.media.siteUrl, activity.media.type);
-            const key = String(seasonInfo.rootId);
-            const entry = data.watchStats[key] || { title: seasonInfo.rootTitle, siteUrl: seasonInfo.rootSiteUrl, count: 0 };
-            entry.count += 1;
-            entry.title = seasonInfo.rootTitle;
-            entry.siteUrl = seasonInfo.rootSiteUrl;
-            entry.cover = activity.media.coverImage?.large || entry.cover || null;
-            data.watchStats[key] = entry;
           }
 
           const { accent, ...payload } = await buildPostPayload({ username: user.username, avatarUrl: user.avatar, activity, seasonInfo, look, ownerId, mentionId, streak, cfg, guildId, discordId: ownerId || user.addedBy || null });

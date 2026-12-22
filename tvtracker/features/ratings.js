@@ -7,7 +7,7 @@ const { getMediaLite, snapshot, titleOf } = require('./media');
 /* ---------------------------------------------------------------------------
  * Ratings — a quick 1-10 score anyone can give an anime (no review needed).
  *
- *  • ⭐ Rate on every activity post, or /rate anime score [note]
+ *  • /rate title score [note] (or a score inside a review)
  *  • /ratings                 the server's anime ranked by members' scores
  *  • /ratings user:@someone   one person's ratings page (sortable, paged)
  *  • /ratings anime:<title>   everyone here's score for one anime + spread
@@ -127,12 +127,15 @@ async function saveRating(userId, guildId, media, score, note) {
   const s = await ctx.loadSocial();
   s.ratings ||= {};
   const mine = (s.ratings[userId] ||= {});
+  const isNew = !mine[media.id];
   const snap = snapshot(media);
   mine[media.id] = { s: score, n: note || null, at: new Date().toISOString(), t: snap.title, c: snap.cover, u: snap.siteUrl };
   const u = social.getUser(s, userId);
   social.markGuild(u, guildId);
   await ctx.saveSocial();
   rememberTitle(media.id, snap.title);
+  // First rating of this title → a short public line in the feed channel (edits stay quiet).
+  if (isNew) ctx.announceRating?.({ userId, guildId, title: snap.title, score }).catch?.(() => {});
   return mine[media.id];
 }
 
@@ -278,7 +281,7 @@ async function boardPayload(guildId, page = 0) {
   const board = serverBoard(core, s, guildId);
   const pages = Math.max(1, Math.ceil(board.length / 10));
   page = Math.min(Math.max(0, page), pages - 1);
-  const children = [ui.text(`-# ⭐ RATINGS · ${ui.esc(ctx.client?.guilds.cache.get(guildId)?.name || 'THIS SERVER').toUpperCase()}\n## 🏆 Top rated by this server\n-# ${board.length} anime rated by members · ⭐ Rate on any post or \`/rate\``)];
+  const children = [ui.text(`-# ⭐ RATINGS · ${ui.esc(ctx.client?.guilds.cache.get(guildId)?.name || 'THIS SERVER').toUpperCase()}\n## 🏆 Top rated by this server\n-# ${board.length} title${board.length === 1 ? '' : 's'} rated by members · rate with \`/rate\` or in a review`)];
   const medals = ['🥇', '🥈', '🥉'];
   if (!board.length) children.push(ui.text('*Nobody here has rated anything yet — be the first!*'));
   else {
